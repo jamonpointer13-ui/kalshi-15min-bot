@@ -28,6 +28,8 @@ MAX_COMMODITY_ENTRY_SEC = float(os.getenv("MAX_COMMODITY_ENTRY_SEC", "3600"))
 MIN_VOLUME_CONTRACTS = float(os.getenv("MIN_VOLUME_CONTRACTS", "5000"))
 RISK_DOLLARS = float(os.getenv("RISK_DOLLARS", "100"))
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 POLL_SECONDS = 2
 SERIES_REFRESH_SEC = 300
 INCLUDE_COMMODITIES = os.getenv("INCLUDE_COMMODITIES", "true").lower() == "true"
@@ -225,12 +227,58 @@ def buy_limit(client: KalshiClient, ticker: str, side: str, price: float, count:
     print(f"[ORDER] {ticker} {side} @{cents}c qty={count} -> {res.get('order', {}).get('order_id')}")
 
 
+def notify(text: str) -> None:
+    """Send a Telegram message. A failure is logged and never stops the bot."""
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+            timeout=5,
+        )
+        if not r.ok:
+            print(f"[TELEGRAM] send failed: HTTP {r.status_code}")
+    except requests.RequestException as exc:
+        # The exception text contains the URL, which holds the token.
+        print(f"[TELEGRAM] send failed: {type(exc).__name__}")
+
+
+def report_results(client: KalshiClient, pending: Dict[str, Dict]) -> None:
+    """Send the result of each traded market once Kalshi has settled it."""
+    for ticker, trade in list(pending.items()):
+        if time.monotonic() < trade["closes_at"]:
+            continue
+        try:
+            market = client.get(f"/markets/{ticker}").get("market", {})
+        except requests.RequestException as exc:
+            print(f"[ERR] result check {ticker}: {exc}")
+            continue
+
+        result = market.get("result")
+        side, price, qty = trade["side"], trade["price"], trade["qty"]
+        if result in ("yes", "no"):
+            won = result == side
+            pnl = qty * (1 - price) if won else -qty * price
+            outcome = f"{'WON' if won else 'LOST'} {'+' if won else '-'}${abs(pnl):.2f} before fees"
+        elif market.get("status") == "finalized":
+            outcome = "settled without a yes/no result, check Kalshi"
+        else:
+            continue  # closed but not settled yet
+
+        mode = "PRACTICE" if DRY_RUN else "LIVE (if the order filled)"
+        print(f"[RESULT] {ticker} {outcome}")
+        notify(f"{mode} closed: {ticker}\n{outcome}")
+        del pending[ticker]
+
+
 def scan_series_group(
     client: KalshiClient,
     label: str,
     series_list: List[str],
     max_entry_sec: float,
     entered: Dict[str, float],
+    pending: Dict[str, Dict],
 ) -> None:
     for series in series_list:
         markets = client.get(
@@ -270,6 +318,12 @@ def scan_series_group(
             )
             buy_limit(client, ticker, side, ask, qty)
             entered[ticker] = time.monotonic() + rem
+            pending[ticker] = {"side": side, "price": ask, "qty": qty, "closes_at": entered[ticker]}
+            mode = "PRACTICE" if DRY_RUN else "LIVE"
+            notify(
+                f"{mode} entry: {ticker}\n"
+                f"{side.upper()} x{qty} at ${ask:.2f} (${qty * ask:.2f})"
+            )
 
 
 def main() -> None:
@@ -289,12 +343,16 @@ def main() -> None:
         key_path=key_path,
     )
     entered: Dict[str, float] = {}
+    pending: Dict[str, Dict] = {}
     series_15m: List[str] = []
     series_commodities: List[str] = []
     last_series_refresh = 0.0
 
+    notify(f"Bot started ({'practice' if DRY_RUN else 'LIVE'} mode)")
+
     while True:
         try:
+            report_results(client, pending)
             now_mono = time.monotonic()
             if not series_15m or (now_mono - last_series_refresh) >= SERIES_REFRESH_SEC:
                 series_15m, series_commodities = discover_series(client)
@@ -304,9 +362,9 @@ def main() -> None:
                     f"commodities={len(series_commodities)} {series_commodities}"
                 )
 
-            scan_series_group(client, "15M", series_15m, MAX_ENTRY_SEC, entered)
+            scan_series_group(client, "15M", series_15m, MAX_ENTRY_SEC, entered, pending)
             if INCLUDE_COMMODITIES and series_commodities:
-                scan_series_group(client, "CMD", series_commodities, MAX_COMMODITY_ENTRY_SEC, entered)
+                scan_series_group(client, "CMD", series_commodities, MAX_COMMODITY_ENTRY_SEC, entered, pending)
         except Exception as exc:
             print(f"[ERR] {exc}")
         time.sleep(POLL_SECONDS)
