@@ -1,6 +1,6 @@
 """Read-only, password-protected trading dashboard."""
-import base64
 import datetime
+import hashlib
 import hmac
 import json
 import os
@@ -14,6 +14,27 @@ from zoneinfo import ZoneInfo
 from store import Store
 
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
+REMEMBER_SECONDS = 90 * 24 * 3600
+
+LOGIN_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0e13;color:#e6eaf2;font:16px system-ui,sans-serif}
+form{width:min(320px,90vw);display:grid;gap:12px;background:#141922;border:1px solid #232b38;border-radius:12px;padding:20px}
+h1{font-size:18px;margin:0}p{margin:0;color:#f0565b;font-size:14px}
+input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #232b38;background:#0b0e13;color:inherit}
+button{background:#4c8dff;border-color:#4c8dff;color:#fff;cursor:pointer}
+</style>
+<form method="post" action="/login"><h1>Trading dashboard</h1>{error}
+<input type="hidden" name="username" value="dashboard" autocomplete="username">
+<input type="password" name="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required autofocus>
+<button>Sign in</button></form></html>"""
+
+
+def session_token(password: str, expires: int) -> str:
+    """Signed with the password, so changing the password signs everyone out."""
+    signature = hmac.new(password.encode(), f"session:{expires}".encode(), hashlib.sha256).hexdigest()
+    return f"{expires}.{signature}"
 
 
 def summarize(trades: List[Dict], tz: str) -> Dict:
@@ -102,24 +123,42 @@ def make_server(store: Store, password: str, tz: str, live: bool, port: int) -> 
             self.wfile.write(body)
 
         def _authorized(self) -> bool:
-            header = self.headers.get("Authorization", "")
-            if not header.startswith("Basic "):
-                return False
-            try:
-                given = base64.b64decode(header[6:]).decode().split(":", 1)[1]
-            except (ValueError, IndexError):
-                return False
-            if hmac.compare_digest(given.encode(), password.encode()):
-                return True
-            time.sleep(1)  # slows down password guessing
+            for part in self.headers.get("Cookie", "").split(";"):
+                name, _, value = part.strip().partition("=")
+                expires = value.split(".")[0]
+                if name == "session" and expires.isdigit() and int(expires) > time.time():
+                    if hmac.compare_digest(value.encode(), session_token(password, int(expires)).encode()):
+                        return True
             return False
 
-        def do_GET(self) -> None:
-            if not self._authorized():
-                self._send(401, "text/plain", b"Password required",
-                           [("WWW-Authenticate", 'Basic realm="Trading dashboard"')])
+        def _login_page(self, code: int, error: str = "") -> None:
+            body = LOGIN_PAGE.replace("{error}", error).encode()
+            self._send(code, "text/html; charset=utf-8", body)
+
+        def do_POST(self) -> None:
+            length = self.headers.get("Content-Length", "")
+            if self.path != "/login" or not length.isdigit() or int(length) > 2000:
+                self._send(404, "text/plain", b"Not found")
                 return
+            form = parse_qs(self.rfile.read(int(length)).decode(errors="replace"))
+            # Phones often add a space when pasting.
+            given = form.get("password", [""])[0].strip()
+            if not hmac.compare_digest(given.encode(), password.encode()):
+                time.sleep(1)  # slows down password guessing
+                self._login_page(401, "<p>Wrong password. Try again.</p>")
+                return
+            token = session_token(password, int(time.time()) + REMEMBER_SECONDS)
+            cookie = f"session={token}; Max-Age={REMEMBER_SECONDS}; Path=/; HttpOnly; Secure; SameSite=Lax"
+            self._send(303, "text/plain", b"", [("Location", "/"), ("Set-Cookie", cookie)])
+
+        def do_GET(self) -> None:
             url = urlparse(self.path)
+            if not self._authorized():
+                if url.path == "/":
+                    self._login_page(200)
+                else:
+                    self._send(401, "text/plain", b"Sign in first")
+                return
             if url.path == "/":
                 with open(PAGE, "rb") as f:
                     self._send(200, "text/html; charset=utf-8", f.read())
