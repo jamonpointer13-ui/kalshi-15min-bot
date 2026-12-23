@@ -24,7 +24,8 @@ MAX_PROB = float(os.getenv("MAX_PROB", "0.98"))
 MAX_ENTRY_SEC = 60.0
 MIN_ENTRY_SEC = 5.0
 MAX_COMMODITY_ENTRY_SEC = float(os.getenv("MAX_COMMODITY_ENTRY_SEC", "3600"))
-MIN_VOLUME_DOLLARS = float(os.getenv("MIN_VOLUME_DOLLARS", "5000"))
+# Kalshi reports market volume as a number of contracts ($1 max payout each).
+MIN_VOLUME_CONTRACTS = float(os.getenv("MIN_VOLUME_CONTRACTS", "5000"))
 RISK_DOLLARS = float(os.getenv("RISK_DOLLARS", "100"))
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
 POLL_SECONDS = 2
@@ -155,7 +156,7 @@ def discover_series(client: KalshiClient) -> Tuple[List[str], List[str]]:
                 ):
                     series_15m.add(ticker)
 
-                if INCLUDE_COMMODITIES and not EXPLICIT_COMMODITY_SERIES:
+                if INCLUDE_COMMODITIES and not EXPLICIT_COMMODITY_SERIES and s.get("category") == "Commodities":
                     if any(kw in blob for kw in COMMODITY_KEYWORDS):
                         commodities.add(ticker)
 
@@ -179,21 +180,11 @@ def seconds_left(market: Dict) -> Optional[float]:
     return (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
 
 
-def market_volume_dollars(market: Dict) -> float:
-    for key in ("volume_dollars", "dollar_volume", "notional_volume_dollars"):
-        val = market.get(key)
-        if val is not None:
-            try:
-                return float(val)
-            except (TypeError, ValueError):
-                pass
-    val = market.get("volume")
-    if val is not None:
-        try:
-            return float(val)
-        except (TypeError, ValueError):
-            pass
-    return 0.0
+def market_volume_contracts(market: Dict) -> float:
+    try:
+        return float(market.get("volume_fp") or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def pick_side(market: Dict, min_prob: float, max_prob: float) -> Optional[Tuple[str, float]]:
@@ -256,8 +247,8 @@ def scan_series_group(
             if rem is None or not (MIN_ENTRY_SEC <= rem <= max_entry_sec):
                 continue
 
-            vol = market_volume_dollars(m)
-            if vol <= MIN_VOLUME_DOLLARS:
+            vol = market_volume_contracts(m)
+            if vol <= MIN_VOLUME_CONTRACTS:
                 continue
 
             choice = pick_side(m, MIN_PROB, MAX_PROB)
