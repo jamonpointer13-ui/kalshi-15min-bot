@@ -120,7 +120,8 @@ def make_server(store: Store, password: str, tz: str, live: bool, port: int) -> 
             ):
                 self.send_header(key, value)
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
         def _authorized(self) -> bool:
             for part in self.headers.get("Cookie", "").split(";"):
@@ -170,6 +171,9 @@ def make_server(store: Store, password: str, tz: str, live: bool, port: int) -> 
                 self._send(200, "application/json", body)
             else:
                 self._send(404, "text/plain", b"Not found")
+
+        # Uptime checks send HEAD, which is otherwise answered with an error (501).
+        do_HEAD = do_GET
 
         def log_message(self, *args) -> None:
             pass
