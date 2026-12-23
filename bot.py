@@ -230,7 +230,7 @@ def scan_series_group(
     label: str,
     series_list: List[str],
     max_entry_sec: float,
-    entered: Set[str],
+    entered: Dict[str, float],
 ) -> None:
     for series in series_list:
         markets = client.get(
@@ -242,6 +242,10 @@ def scan_series_group(
             ticker = m["ticker"]
             if ticker in entered:
                 continue
+
+            # One trade at a time: wait until the last traded market has closed.
+            if any(closes_at > time.monotonic() for closes_at in entered.values()):
+                return
 
             rem = seconds_left(m)
             if rem is None or not (MIN_ENTRY_SEC <= rem <= max_entry_sec):
@@ -265,7 +269,7 @@ def scan_series_group(
                 f"side={side} ask=${ask:.2f} qty={qty}"
             )
             buy_limit(client, ticker, side, ask, qty)
-            entered.add(ticker)
+            entered[ticker] = time.monotonic() + rem
 
 
 def main() -> None:
@@ -284,7 +288,7 @@ def main() -> None:
         key_pem=key_pem,
         key_path=key_path,
     )
-    entered: Set[str] = set()
+    entered: Dict[str, float] = {}
     series_15m: List[str] = []
     series_commodities: List[str] = []
     last_series_refresh = 0.0
