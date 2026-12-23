@@ -2,7 +2,6 @@ import base64
 import datetime
 import os
 import time
-import uuid
 from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
@@ -10,6 +9,10 @@ import requests
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding
 from dotenv import load_dotenv
+
+import dashboard
+import trading
+from store import Store, default_path
 
 load_dotenv()
 
@@ -30,6 +33,10 @@ RISK_DOLLARS = float(os.getenv("RISK_DOLLARS", "100"))
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true"
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+# Live mode stops opening trades for the day once losses reach this (0 = no limit).
+MAX_DAILY_LOSS = float(os.getenv("MAX_DAILY_LOSS", "100"))
+TIMEZONE = os.getenv("DASHBOARD_TZ", "America/Chicago")
+MODE = "practice" if DRY_RUN else "live"
 POLL_SECONDS = 2
 SERIES_REFRESH_SEC = 300
 INCLUDE_COMMODITIES = os.getenv("INCLUDE_COMMODITIES", "true").lower() == "true"
@@ -209,24 +216,6 @@ def contracts_for_risk(risk_dollars: float, ask_price: float) -> int:
     return int(risk_dollars // ask_price)
 
 
-def buy_limit(client: KalshiClient, ticker: str, side: str, price: float, count: int) -> None:
-    cents = int(round(price * 100))
-    payload = {
-        "ticker": ticker,
-        "action": "buy",
-        "side": side,
-        "type": "limit",
-        "count": count,
-        "client_order_id": str(uuid.uuid4()),
-        "yes_price" if side == "yes" else "no_price": cents,
-    }
-    if DRY_RUN:
-        print(f"[DRY_RUN] {payload}")
-        return
-    res = client.post("/portfolio/orders", payload)
-    print(f"[ORDER] {ticker} {side} @{cents}c qty={count} -> {res.get('order', {}).get('order_id')}")
-
-
 def notify(text: str) -> None:
     """Send a Telegram message. A failure is logged and never stops the bot."""
     if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
@@ -244,32 +233,10 @@ def notify(text: str) -> None:
         print(f"[TELEGRAM] send failed: {type(exc).__name__}")
 
 
-def report_results(client: KalshiClient, pending: Dict[str, Dict]) -> None:
-    """Send the result of each traded market once Kalshi has settled it."""
-    for ticker, trade in list(pending.items()):
-        if time.monotonic() < trade["closes_at"]:
-            continue
-        try:
-            market = client.get(f"/markets/{ticker}").get("market", {})
-        except requests.RequestException as exc:
-            print(f"[ERR] result check {ticker}: {exc}")
-            continue
-
-        result = market.get("result")
-        side, price, qty = trade["side"], trade["price"], trade["qty"]
-        if result in ("yes", "no"):
-            won = result == side
-            pnl = qty * (1 - price) if won else -qty * price
-            outcome = f"{'WON' if won else 'LOST'} {'+' if won else '-'}${abs(pnl):.2f} before fees"
-        elif market.get("status") == "finalized":
-            outcome = "settled without a yes/no result, check Kalshi"
-        else:
-            continue  # closed but not settled yet
-
-        mode = "PRACTICE" if DRY_RUN else "LIVE (if the order filled)"
-        print(f"[RESULT] {ticker} {outcome}")
-        notify(f"{mode} closed: {ticker}\n{outcome}")
-        del pending[ticker]
+def loss_limit_hit(store: Store) -> bool:
+    if DRY_RUN or MAX_DAILY_LOSS <= 0:
+        return False
+    return store.pnl_since("live", trading.day_start(TIMEZONE)) <= -MAX_DAILY_LOSS
 
 
 def scan_series_group(
@@ -277,10 +244,12 @@ def scan_series_group(
     label: str,
     series_list: List[str],
     max_entry_sec: float,
-    entered: Dict[str, float],
-    pending: Dict[str, Dict],
+    store: Store,
 ) -> None:
     for series in series_list:
+        if store.busy(MODE):  # one trade at a time
+            return
+
         markets = client.get(
             "/markets",
             params={"series_ticker": series, "status": "open", "limit": 50},
@@ -288,12 +257,8 @@ def scan_series_group(
 
         for m in markets:
             ticker = m["ticker"]
-            if ticker in entered:
+            if store.traded(ticker, MODE):
                 continue
-
-            # One trade at a time: wait until the last traded market has closed.
-            if any(closes_at > time.monotonic() for closes_at in entered.values()):
-                return
 
             rem = seconds_left(m)
             if rem is None or not (MIN_ENTRY_SEC <= rem <= max_entry_sec):
@@ -316,14 +281,10 @@ def scan_series_group(
                 f"[ENTRY:{label}] {series} {ticker} vol={vol:.0f} rem={rem:.1f}s "
                 f"side={side} ask=${ask:.2f} qty={qty}"
             )
-            buy_limit(client, ticker, side, ask, qty)
-            entered[ticker] = time.monotonic() + rem
-            pending[ticker] = {"side": side, "price": ask, "qty": qty, "closes_at": entered[ticker]}
-            mode = "PRACTICE" if DRY_RUN else "LIVE"
-            notify(
-                f"{mode} entry: {ticker}\n"
-                f"{side.upper()} x{qty} at ${ask:.2f} (${qty * ask:.2f})"
+            trading.enter(
+                client, store, notify, MODE, ticker, series, side, ask, qty, time.time() + rem
             )
+            return
 
 
 def main() -> None:
@@ -342,8 +303,16 @@ def main() -> None:
         key_pem=key_pem,
         key_path=key_path,
     )
-    entered: Dict[str, float] = {}
-    pending: Dict[str, Dict] = {}
+    # Without a volume, Railway wipes the trade history on every deploy, and the
+    # one-trade and daily-loss limits depend on it.
+    if not DRY_RUN and os.getenv("RAILWAY_ENVIRONMENT_ID") and not os.getenv("RAILWAY_VOLUME_MOUNT_PATH"):
+        raise RuntimeError("Live trading needs a Railway volume attached to this service.")
+    store = Store(default_path())
+    try:
+        dashboard.start(store, TIMEZONE, not DRY_RUN)
+    except OSError as exc:
+        print(f"[DASHBOARD] could not start: {exc}")
+    limit_announced = 0.0
     series_15m: List[str] = []
     series_commodities: List[str] = []
     last_series_refresh = 0.0
@@ -352,7 +321,9 @@ def main() -> None:
 
     while True:
         try:
-            report_results(client, pending)
+            if not DRY_RUN:
+                trading.reconcile(client, store, notify)
+            trading.settle(client, store, notify)
             now_mono = time.monotonic()
             if not series_15m or (now_mono - last_series_refresh) >= SERIES_REFRESH_SEC:
                 series_15m, series_commodities = discover_series(client)
@@ -362,9 +333,16 @@ def main() -> None:
                     f"commodities={len(series_commodities)} {series_commodities}"
                 )
 
-            scan_series_group(client, "15M", series_15m, MAX_ENTRY_SEC, entered, pending)
-            if INCLUDE_COMMODITIES and series_commodities:
-                scan_series_group(client, "CMD", series_commodities, MAX_COMMODITY_ENTRY_SEC, entered, pending)
+            if loss_limit_hit(store):
+                today = trading.day_start(TIMEZONE)
+                if limit_announced != today:
+                    limit_announced = today
+                    print("[LIMIT] daily loss limit reached, no more trades today")
+                    notify(f"Daily loss limit of ${MAX_DAILY_LOSS:.2f} reached. No more trades today.")
+            else:
+                scan_series_group(client, "15M", series_15m, MAX_ENTRY_SEC, store)
+                if INCLUDE_COMMODITIES and series_commodities:
+                    scan_series_group(client, "CMD", series_commodities, MAX_COMMODITY_ENTRY_SEC, store)
         except Exception as exc:
             print(f"[ERR] {exc}")
         time.sleep(POLL_SECONDS)
