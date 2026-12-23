@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kalshi Trading Dashboard</title>
+<style>
+  :root { --bg:#0b0e13; --card:#141922; --line:#232b38; --text:#e6eaf2; --dim:#8a94a6; --up:#22c58b; --down:#f0565b; --accent:#4c8dff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:1240px; margin:0 auto; padding:16px; display:grid; gap:14px; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; }
+  h1 { font-size:18px; margin:0; }
+  h2 { font-size:13px; margin:0 0 10px; color:var(--dim); text-transform:uppercase; letter-spacing:.06em; font-weight:600; }
+  button { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 12px; cursor:pointer; font:inherit; }
+  button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; min-width:0; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; }
+  .tile b { display:block; font-size:22px; font-variant-numeric:tabular-nums; }
+  .tile span, .sub, .dim { color:var(--dim); font-size:12px; }
+  .up { color:var(--up); } .down { color:var(--down); }
+  .two { display:grid; grid-template-columns:2fr 1fr; gap:14px; }
+  .calhead { display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap; }
+  .cal { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); gap:4px; }
+  .dow { color:var(--dim); font-size:11px; text-align:center; }
+  .day { min-height:72px; border:1px solid var(--line); border-radius:8px; padding:5px; font-variant-numeric:tabular-nums; overflow:hidden; }
+  .day.blank { border-color:transparent; }
+  .day.win { background:rgba(34,197,139,.16); border-color:rgba(34,197,139,.5); cursor:pointer; }
+  .day.loss { background:rgba(240,86,91,.16); border-color:rgba(240,86,91,.5); cursor:pointer; }
+  .day.today { outline:2px solid var(--accent); }
+  .day.picked { outline:2px solid var(--text); }
+  .day.week { background:#10141c; }
+  .day em { font-style:normal; color:var(--dim); font-size:11px; display:block; }
+  .day b { display:block; font-size:14px; margin-top:4px; white-space:nowrap; }
+  .scroll { overflow:auto; max-height:420px; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  th, td { text-align:right; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:500; font-size:12px; position:sticky; top:0; background:var(--card); }
+  th:first-child, td:first-child { text-align:left; }
+  svg { width:100%; height:240px; display:block; }
+  #error { color:var(--down); }
+  .short { display:none; }
+  @media (max-width:860px) { .two { grid-template-columns:1fr; } }
+  @media (max-width:560px) {
+    main { padding:10px; }
+    .card { padding:10px; } .cal { gap:3px; }
+    .day { min-height:50px; padding:3px 2px; } .day b { font-size:11px; } .day em.n { display:none; }
+    .full { display:none; } .short { display:inline; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Kalshi Trading Dashboard</h1><div class="sub" id="status">Loading</div></div>
+    <div><button data-mode="practice">Practice</button> <button data-mode="live">Live</button></div>
+  </header>
+  <div id="error"></div>
+  <section class="tiles" id="tiles"></section>
+  <section class="two">
+    <div class="card"><h2>Equity curve</h2><div id="equity"></div></div>
+    <div class="card"><h2>Performance</h2><table id="stats"></table></div>
+  </section>
+  <section class="card">
+    <div class="calhead">
+      <div><h2 style="margin:0">P&amp;L calendar</h2><div id="monthTotal" class="sub"></div></div>
+      <div><button id="prev" aria-label="Previous month">&lsaquo;</button> <b id="month"></b> <button id="next" aria-label="Next month">&rsaquo;</button></div>
+    </div>
+    <div class="cal" id="cal"></div>
+  </section>
+  <section class="card"><h2>Open trades</h2><div class="scroll"><table id="open"></table></div></section>
+  <section class="two">
+    <div class="card"><h2 id="historyTitle">Trade history</h2><div class="scroll"><table id="history"></table></div></div>
+    <div class="card"><h2>By market</h2><div class="scroll"><table id="series"></table></div></div>
+  </section>
+</main>
+<script>
+let data, mode = "", month, picked = null;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const money = (v, sign = true) => v == null ? "-" : (v < 0 ? "-" : sign && v > 0 ? "+" : "") + "$" + Math.abs(v).toFixed(2);
+const pct = v => v == null ? "-" : (v * 100).toFixed(1) + "%";
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+// Phones show whole dollars so a day's result fits its calendar square.
+const cell = v => `<span class="full">${money(v)}</span><span class="short">${(v < 0 ? "-" : "+") + Math.round(Math.abs(v))}</span>`;
+const tone = v => v > 0 ? "up" : v < 0 ? "down" : "";
+const when = t => new Date(t * 1000).toLocaleString("en-US", {timeZone:data.timezone, month:"short", day:"numeric", hour:"numeric", minute:"2-digit"});
+
+function tiles(s) {
+  const pf = s.profit_factor == null ? (s.gross_win ? "No losses" : "-") : s.profit_factor.toFixed(2);
+  const items = [
+    ["Net P&L", money(s.net), tone(s.net), "after fees"],
+    ["Today", money(s.today), tone(s.today), data.today_date],
+    ["Profit factor", pf, s.profit_factor == null ? "" : tone(s.profit_factor - 1), "gross wins / gross losses"],
+    ["Win rate", pct(s.win_rate), s.win_rate == null ? "" : tone(s.win_rate - s.break_even), "break even: " + pct(s.break_even)],
+    ["Trades", s.trades, "", plural(s.wins, "win") + ", " + s.losses + (s.losses === 1 ? " loss" : " losses")],
+    ["Max drawdown", money(-s.max_drawdown), tone(-s.max_drawdown), "largest drop from a peak"],
+  ];
+  $("tiles").innerHTML = items.map(([name, value, cls, note]) =>
+    `<div class="card tile"><span>${name}</span><b class="${cls}">${value}</b><span>${note}</span></div>`).join("");
+  const rows = [
+    ["Average win", money(s.avg_win)], ["Average loss", money(s.avg_loss)],
+    ["Expectancy per trade", money(s.expectancy)], ["Gross profit", money(s.gross_win)],
+    ["Gross loss", money(-s.gross_loss)], ["Fees paid", money(s.fees, false)],
+    ["Best day", money(s.best_day)], ["Worst day", money(s.worst_day)],
+    ["Current streak", s.streak > 0 ? s.streak + " wins" : s.streak < 0 ? -s.streak + " losses" : "-"],
+    ["Longest win / loss streak", s.best_streak + " / " + s.worst_streak],
+  ];
+  $("stats").innerHTML = rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+}
+
+function equity(points) {
+  if (!points.length) { $("equity").innerHTML = '<div class="dim">No closed trades yet.</div>'; return; }
+  const W = 800, H = 240, P = 8, values = [0, ...points.map(p => p.v)];
+  const lo = Math.min(...values), hi = Math.max(...values), span = hi - lo || 1;
+  const x = i => P + i * (W - 2 * P) / (values.length - 1), y = v => P + (hi - v) * (H - 2 * P) / span;
+  const line = values.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const color = values.at(-1) >= 0 ? "var(--up)" : "var(--down)";
+  $("equity").innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Cumulative profit and loss">
+    <line x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>
+    <polygon points="${x(0)},${y(0)} ${line} ${x(values.length - 1)},${y(0)}" fill="${color}" opacity=".12"/>
+    <polyline points="${line}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+    <div class="sub">High ${money(hi)} &middot; Low ${money(lo)} &middot; Now ${money(values.at(-1))}</div>`;
+}
+
+function calendar() {
+  const [y, m] = month, daily = data.stats.daily;
+  const first = new Date(y, m, 1).getDay(), count = new Date(y, m + 1, 0).getDate();
+  $("month").textContent = new Date(y, m, 1).toLocaleString("en-US", {month:"long", year:"numeric"});
+  let html = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat","Week"].map(d => `<div class="dow">${d}</div>`).join("");
+  let week = 0, weekTrades = 0, total = 0, trades = 0, wins = 0, losses = 0;
+  const cells = Math.ceil((first + count) / 7) * 7;
+  for (let i = 0; i < cells; i++) {
+    const n = i - first + 1;
+    if (n < 1 || n > count) html += '<div class="day blank"></div>';
+    else {
+      const key = `${y}-${String(m + 1).padStart(2, "0")}-${String(n).padStart(2, "0")}`, d = daily[key];
+      let cls = key === data.today_date ? " today" : "";
+      if (key === picked) cls += " picked";
+      if (d) {
+        cls += d.pnl >= 0 ? " win" : " loss";
+        week += d.pnl; weekTrades += d.trades; total += d.pnl; trades += d.trades;
+        d.pnl >= 0 ? wins++ : losses++;
+      }
+      html += `<div class="day${cls}" ${d ? `data-day="${key}"` : ""}><em>${n}</em>${d ?
+        `<b class="${tone(d.pnl)}">${cell(d.pnl)}</b><em class="n">${plural(d.trades, "trade")}, ${Math.round(100 * d.wins / d.trades)}% won</em>` : ""}</div>`;
+    }
+    if (i % 7 === 6) {
+      html += `<div class="day week"><em>Wk ${(i + 1) / 7}</em><b class="${tone(week)}">${weekTrades ? cell(week) : "-"}</b><em class="n">${plural(weekTrades, "trade")}</em></div>`;
+      week = 0; weekTrades = 0;
+    }
+  }
+  $("cal").innerHTML = html;
+  $("monthTotal").innerHTML = `Month: <b class="${tone(total)}">${money(total)}</b> &middot; ${plural(trades, "trade")} &middot; ${plural(wins, "green day")}, ${plural(losses, "red day")}`;
+}
+
+function table(id, head, rows, empty) {
+  $(id).innerHTML = rows.length
+    ? `<tr>${head.map(h => `<th>${h}</th>`).join("")}</tr>` + rows.map(r => `<tr>${r.map(c => `<td>${c}</td>`).join("")}</tr>`).join("")
+    : `<tr><td class="dim">${empty}</td></tr>`;
+}
+
+function tables() {
+  const side = t => t.side.toUpperCase();
+  table("open", ["Market","Side","Contracts","Price","Cost","Closes"],
+    data.open.map(t => [esc(t.ticker), side(t), +t.qty, money(t.price, false), money(t.qty * t.price, false),
+      t.status === "pending" ? "Checking order" : when(t.closes_at)]), "No open trades.");
+  const shown = picked ? data.history.filter(t => t.day === picked) : data.history;
+  $("historyTitle").innerHTML = picked ? `Trades on ${picked} <button id="clear">Show all</button>` : "Trade history";
+  table("history", ["Market","Closed","Side","Contracts","Price","Fees","Result","P&amp;L"],
+    shown.map(t => [esc(t.ticker), when(t.closes_at), side(t), +t.qty, money(t.price, false), money(t.fees, false),
+      t.status.toUpperCase(), `<span class="${tone(t.pnl)}">${money(t.pnl)}</span>`]), "No closed trades yet.");
+  table("series", ["Market","Trades","Win rate","P&amp;L"],
+    Object.entries(data.stats.by_series).sort((a, b) => b[1].pnl - a[1].pnl)
+      .map(([k, v]) => [esc(k), v.trades, pct(v.wins / v.trades), `<span class="${tone(v.pnl)}">${money(v.pnl)}</span>`]),
+    "No closed trades yet.");
+}
+
+function render() {
+  tiles(data.stats); equity(data.stats.equity); calendar(); tables();
+  document.querySelectorAll("[data-mode]").forEach(b => b.classList.toggle("on", b.dataset.mode === data.mode));
+  $("status").textContent = `Bot is in ${data.bot_mode} mode. Times in ${data.timezone}. Updated ${new Date().toLocaleTimeString()}.` +
+    (data.mode === "practice" ? " Practice results assume every order fills at the asking price; fees are estimates." : "");
+}
+
+async function load() {
+  try {
+    const res = await fetch(location.origin + "/api/data?mode=" + mode);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+    mode = data.mode;
+    month ||= data.today_date.split("-").slice(0, 2).map((v, i) => +v - i);
+    $("error").textContent = "";
+    render();
+  } catch (e) { $("error").textContent = "Could not load data: " + e.message; }
+}
+
+document.addEventListener("click", e => {
+  const day = e.target.closest("[data-day]");
+  if (e.target.dataset.mode) { mode = e.target.dataset.mode; picked = null; load(); return; }
+  if (e.target.id === "prev" || e.target.id === "next") {
+    const d = new Date(month[0], month[1] + (e.target.id === "next" ? 1 : -1), 1);
+    month = [d.getFullYear(), d.getMonth()];
+  } else if (day) picked = picked === day.dataset.day ? null : day.dataset.day;
+  else if (e.target.id === "clear") picked = null;
+  else return;
+  calendar(); tables();
+});
+load();
+setInterval(load, 15000);
+</script>
+</body>
+</html>
