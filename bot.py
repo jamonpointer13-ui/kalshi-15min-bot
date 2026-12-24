@@ -22,10 +22,10 @@ EXAMPLE_FAKE_PRIVATE_KEY_PEM = """-----BEGIN PRIVATE KEY-----
 FAKE_EXAMPLE_ONLY_REPLACE_IN_RAILWAY_VARIABLES
 -----END PRIVATE KEY-----"""
 
-MIN_PROB = float(os.getenv("MIN_PROB", "0.97"))
-MAX_PROB = float(os.getenv("MAX_PROB", "0.98"))
-MAX_ENTRY_SEC = 60.0
-MIN_ENTRY_SEC = 5.0
+MIN_PROB = float(os.getenv("MIN_PROB", "0.99"))
+MAX_PROB = float(os.getenv("MAX_PROB", "0.99"))
+MAX_ENTRY_SEC = 30.0
+MIN_ENTRY_SEC = 1.0
 MAX_COMMODITY_ENTRY_SEC = float(os.getenv("MAX_COMMODITY_ENTRY_SEC", "3600"))
 # Kalshi reports market volume as a number of contracts ($1 max payout each).
 MIN_VOLUME_CONTRACTS = float(os.getenv("MIN_VOLUME_CONTRACTS", "5000"))
