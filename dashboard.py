@@ -16,6 +16,11 @@ from store import Store
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
 REMEMBER_SECONDS = 90 * 24 * 3600
 
+PRICE_BUCKETS = {
+    "0.97-0.98": (0.965, 0.985),
+    "0.99": (0.985, 0.995),
+}
+
 LOGIN_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in</title>
 <style>
@@ -35,6 +40,25 @@ def session_token(password: str, expires: int) -> str:
     """Signed with the password, so changing the password signs everyone out."""
     signature = hmac.new(password.encode(), f"session:{expires}".encode(), hashlib.sha256).hexdigest()
     return f"{expires}.{signature}"
+
+
+def _normalize_price(raw_price) -> float:
+    p = float(raw_price)
+    return p / 100.0 if p > 1.5 else p
+
+
+def _matches_price_filter(trade: Dict, price_filter: str) -> bool:
+    if not price_filter or price_filter == "all":
+        return True
+    p = _normalize_price(trade.get("price", 0.0))
+    if price_filter in PRICE_BUCKETS:
+        lo, hi = PRICE_BUCKETS[price_filter]
+        return lo <= p < hi
+    try:
+        target = _normalize_price(price_filter)
+        return abs(p - target) < 1e-6
+    except ValueError:
+        return True
 
 
 def summarize(trades: List[Dict], tz: str) -> Dict:
@@ -73,7 +97,10 @@ def summarize(trades: List[Dict], tz: str) -> Dict:
         "losses": len(losses),
         "win_rate": len(wins) / n if n else None,
         # The win rate needed to break even at the prices actually paid.
-        "break_even": sum(t["price"] + t["fees"] / t["qty"] for t in done) / n if n else None,
+        "break_even": (
+            sum(t["price"] + (t["fees"] / t["qty"] if t.get("qty") else 0.0) for t in done) / n
+            if n else None
+        ),
         "profit_factor": gross_win / gross_loss if gross_loss else None,
         "gross_win": gross_win,
         "gross_loss": gross_loss,
@@ -93,20 +120,25 @@ def summarize(trades: List[Dict], tz: str) -> Dict:
     }
 
 
-def payload(store: Store, mode: str, tz: str, live: bool) -> Dict:
+def payload(store: Store, mode: str, tz: str, live: bool, price_filter: str = "all") -> Dict:
     trades = store.history(mode)
     zone = ZoneInfo(tz)
+    filtered = []
     for t in trades:
         t["day"] = datetime.datetime.fromtimestamp(t["closes_at"], zone).date().isoformat()
+        if _matches_price_filter(t, price_filter):
+            filtered.append(t)
     return {
         "mode": mode,
+        "price_filter": price_filter or "all",
+        "price_buckets": ["all", "0.97-0.98", "0.99"],
         "bot_mode": "live" if live else "practice",
         "timezone": tz,
         "today_date": datetime.datetime.now(zone).date().isoformat(),
         "updated": time.time(),
-        "stats": summarize(trades, tz),
-        "open": [t for t in trades if t["status"] in ("open", "pending")],
-        "history": [t for t in reversed(trades) if t["status"] in ("won", "lost", "void")][:2000],
+        "stats": summarize(filtered, tz),
+        "open": [t for t in filtered if t["status"] in ("open", "pending")],
+        "history": [t for t in reversed(filtered) if t["status"] in ("won", "lost", "void")][:2000],
     }
 
 
@@ -164,10 +196,12 @@ def make_server(store: Store, password: str, tz: str, live: bool, port: int) -> 
                 with open(PAGE, "rb") as f:
                     self._send(200, "text/html; charset=utf-8", f.read())
             elif url.path == "/api/data":
-                mode = parse_qs(url.query).get("mode", [""])[0]
+                qs = parse_qs(url.query)
+                mode = qs.get("mode", [""])[0]
                 if mode not in ("practice", "live"):
                     mode = "live" if live else "practice"
-                body = json.dumps(payload(store, mode, tz, live)).encode()
+                price_filter = qs.get("price", ["all"])[0].strip()
+                body = json.dumps(payload(store, mode, tz, live, price_filter)).encode()
                 self._send(200, "application/json", body)
             else:
                 self._send(404, "text/plain", b"Not found")
